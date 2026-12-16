@@ -1,0 +1,81 @@
+%global app_version @APP_VERSION@
+%global deb_tag @DEB_TAG@
+%global pkg_release @RPM_RELEASE@
+
+# Prebuilt upstream payload: do not rebuild debuginfo, do not run brp-strip
+# (the binaries inside the .deb are already stripped and signed upstream).
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+# libslint_cpp.so is shipped in the private directory /usr/lib/crossdesk and
+# loaded through the launcher's LD_LIBRARY_PATH; it is not a system library.
+%global __requires_exclude ^libslint_cpp\\.so
+%global __provides_exclude ^libslint_cpp\\.so
+
+Name:           crossdesk
+Version:        %{app_version}
+Release:        %{pkg_release}%{?dist}
+Summary:        Lightweight cross-platform remote desktop client
+License:        GPL-3.0-only
+URL:            https://github.com/kunkundi/crossdesk
+# Official upstream Linux package that this RPM repackages.
+Source0:        @DEB_URL@
+# License text from the upstream repository (not shipped inside the .deb).
+Source1:        LICENSE
+ExclusiveArch:  x86_64
+BuildRequires:  binutils
+BuildRequires:  xz
+
+# Loaded with dlopen() at runtime (not visible as NEEDED entries).
+Requires:       alsa-lib
+Requires:       fuse3
+
+# Wayland hosting goes through xdg-desktop-portal + PipeWire.
+Recommends:     pipewire-libs
+Recommends:     xdg-desktop-portal
+Recommends:     (xdg-desktop-portal-kde or xdg-desktop-portal-gtk or xdg-desktop-portal-wlr)
+# System tray icon (optional, loaded with dlopen()).
+Recommends:     (libayatana-appindicator-gtk3 or libappindicator-gtk3)
+# Saved credentials (optional).
+Recommends:     libsecret
+# Needed only by the bundled updater's pkexec helper.
+Recommends:     polkit
+
+%description
+CrossDesk is a lightweight, cross-platform remote desktop application built on
+MiniRTC. It supports desktop, browser, mobile and terminal clients, self-hosted
+signalling/TURN relay, direct IP connections on a LAN, and Linux headless
+operation with an existing X11 desktop or an Xvfb/Xfce virtual desktop.
+
+This package repackages the official Linux release @DEB_TAG@ (asset
+@DEB_NAME@, SHA-256 @DEB_SHA256@) for Fedora. It installs to the same paths as
+the upstream Debian package.
+
+%prep
+%setup -q -c -T
+ar x %{SOURCE0}
+tar -xJf data.tar.xz
+cp %{SOURCE1} LICENSE
+
+%install
+install -d %{buildroot}/usr
+cp -a usr/. %{buildroot}/usr/
+
+# The upstream in-app updater only knows dpkg/apt and .deb downloads. Without
+# this marker CrossDesk falls back to opening the GitHub Releases page, so the
+# package is updated through dnf instead of having a .deb forced onto Fedora.
+rm -f %{buildroot}/usr/lib/crossdesk/package-name
+
+%files
+%license LICENSE
+%{_bindir}/crossdesk
+%{_bindir}/CrossDesk
+%{_prefix}/lib/crossdesk/crossdesk-bin
+%{_prefix}/lib/crossdesk/crossdesk_updater
+%{_prefix}/lib/crossdesk/libslint_cpp.so
+%{_datadir}/applications/crossdesk.desktop
+%{_datadir}/applications/crossdesk-remote-control.desktop
+%{_datadir}/icons/hicolor/*/apps/crossdesk.png
+
+%changelog
+* @CHANGELOG_DATE@ @MAINTAINER@ - %{app_version}-%{pkg_release}
+- Repackage upstream @DEB_TAG@ Linux release for Fedora.

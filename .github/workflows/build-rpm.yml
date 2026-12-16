@@ -1,0 +1,180 @@
+name: Build CrossDesk RPM
+
+on:
+  schedule:
+    # Check upstream for a new official release every 6 hours.
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream release tag to build (empty = newest release with a Linux .deb)"
+        required: false
+        default: ""
+      force:
+        description: "Rebuild and replace release assets even if this tag is already packaged"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "SPECS/**"
+      - "scripts/**"
+      - "LICENSE"
+      - ".github/workflows/build-rpm.yml"
+
+# Needed to create releases and push the rpm-repo branch.
+permissions:
+  contents: write
+
+concurrency:
+  group: crossdesk-rpm-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      built: ${{ steps.gate.outputs.build }}
+      tag: ${{ steps.meta.outputs.tag }}
+      rpm_version: ${{ steps.meta.outputs.rpm_version }}
+      rpm_release: ${{ steps.meta.outputs.rpm_release }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve upstream release
+        id: meta
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/resolve_upstream.py --tag "${UPSTREAM_TAG:-}" --env "$GITHUB_OUTPUT" | tee meta.json
+
+      - name: Decide whether a build is needed
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          FORCE: ${{ github.event_name == 'push' || inputs.force == true }}
+        run: |
+          set -euo pipefail
+          build=true
+          if [[ "$FORCE" != "true" ]] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -q '\.x86_64\.rpm$'; then
+              build=false
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          if [[ "$build" == "false" ]]; then
+            echo "::notice::Upstream release $TAG is already packaged; skipping build."
+          else
+            echo "::notice::Building RPM for $TAG (force=$FORCE)."
+          fi
+
+      - name: Build RPM in Fedora 45 container
+        if: steps.gate.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          docker run --rm \
+            -v "$PWD:/work" -w /work \
+            fedora:45 /bin/bash /work/scripts/ci-build.sh --meta /work/meta.json
+
+      - name: Upload RPM artifacts
+        if: steps.gate.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: crossdesk-rpm-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.gate.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.rpm_version }}
+          RELEASE: ${{ steps.meta.outputs.rpm_release }}
+          DEB_NAME: ${{ steps.meta.outputs.deb_name }}
+          DEB_SHA256: ${{ steps.meta.outputs.deb_sha256 }}
+          UPSTREAM_URL: ${{ steps.meta.outputs.release_url }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## CrossDesk RPM ${TAG}
+
+          Unofficial Fedora RPM repackaged from the official upstream Linux release.
+
+          - Upstream release: ${UPSTREAM_URL}
+          - Upstream asset: ${DEB_NAME}
+          - Upstream .deb SHA-256: ${DEB_SHA256:-not provided by GitHub API}
+          - Built RPM: crossdesk-${VERSION}-${RELEASE}.fc45.x86_64.rpm
+
+          Install (replace the file name if needed):
+
+              sudo dnf install ./crossdesk-${VERSION}-${RELEASE}.fc45.x86_64.rpm
+
+          Update: use the dnf repository described in the repository README, or download the newer release.
+
+          SHA-256 checksums are attached as SHA256SUMS.
+          This is an unofficial repackaging; please report packaging issues in this repository, not upstream.
+          EOF
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.rpm dist/SHA256SUMS --clobber --repo "$REPO"
+          else
+            gh release create "$TAG" dist/*.x86_64.rpm dist/*.src.rpm dist/SHA256SUMS \
+              --repo "$REPO" --title "CrossDesk RPM ${TAG}" --notes-file release-notes.md
+          fi
+          echo "::notice::Published RPM ${VERSION}-${RELEASE} as release ${TAG}."
+
+  update-repo:
+    needs: build
+    if: needs.build.outputs.built == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download built RPMs
+        uses: actions/download-artifact@v4
+        with:
+          name: crossdesk-rpm-dist
+          path: dist
+
+      - name: Update rpm-repo branch (dnf repository)
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -rf repo-worktree
+          if git ls-remote --exit-code --heads origin rpm-repo >/dev/null 2>&1; then
+            git fetch --depth=1 origin rpm-repo:refs/remotes/origin/rpm-repo
+            git worktree add -B rpm-repo repo-worktree origin/rpm-repo
+          else
+            git worktree add --detach repo-worktree
+            git -C repo-worktree checkout --orphan rpm-repo
+            git -C repo-worktree rm -rf --quiet .
+          fi
+          mkdir -p repo-worktree/x86_64 repo-worktree/SRPMS
+          cp dist/*.x86_64.rpm repo-worktree/x86_64/
+          cp dist/*.src.rpm repo-worktree/SRPMS/
+          # Keep the five newest package versions in the dnf repository.
+          (cd repo-worktree/x86_64 && ls -1 ./*.rpm | sort -V | head -n -5 | xargs -r rm -f)
+          (cd repo-worktree/SRPMS && ls -1 ./*.rpm | sort -V | head -n -5 | xargs -r rm -f)
+          docker run --rm -v "$PWD:/work" -w /work fedora:45 \
+            /bin/bash -c 'dnf -q -y install --setopt=install_weak_deps=False createrepo_c >/dev/null && createrepo_c --quiet --database /work/repo-worktree/x86_64'
+          git -C repo-worktree add -A
+          if git -C repo-worktree diff --cached --quiet; then
+            echo "rpm-repo branch unchanged"
+            exit 0
+          fi
+          git -C repo-worktree commit -m "rpm-repo: ${TAG}"
+          git -C repo-worktree push origin HEAD:refs/heads/rpm-repo
+          echo "::notice::Updated rpm-repo branch with ${TAG}."
