@@ -27,24 +27,43 @@ _CORE_VERSION_RE = re.compile(r"^(\d+(?:\.\d+){1,3})(.*)$")
 
 
 def parse_rpm_identity(tag: str) -> tuple[str, str]:
-    """Map an upstream tag such as v1.7.11-2-20261215 to RPM Version/Release.
+    """Map an upstream tag to RPM Version/Release with monotonic ordering.
 
     RPM does not allow '-' in Version, so the dotted numeric prefix becomes
-    Version and the remaining suffix is sanitised into Release:
-      v1.7.11-2-20261215 -> Version 1.7.11, Release 2.20261215
-      v1.7.12-20261220   -> Version 1.7.12, Release 20261220
-      v1.7.12            -> Version 1.7.12, Release 1
+    Version and the remaining suffix becomes Release. Upstream uses two
+    suffixes for the same core version:
+      v1.7.13-20261217    -> Version 1.7.13, Release 20261217
+      v1.7.13-4-20261221  -> Version 1.7.13, Release 20261221.4
+      v1.7.11-20261214    -> Version 1.7.11, Release 20261214
+      v1.7.12             -> Version 1.7.12, Release 1
+
+    A leading date keeps ordering chronological regardless of whether the
+    upstream tag has a sequence number ("-4-") or not; putting the sequence
+    number after the date makes 20261221.4 newer than 20261217.
     """
     body = tag[1:] if tag.startswith("v") else tag
     match = _CORE_VERSION_RE.match(body)
     if not match:
         raise SystemExit(f"Cannot derive RPM version from upstream tag {tag!r}")
-    version, suffix = match.group(1), match.group(2)
-    release = re.sub(r"[^0-9A-Za-z.]+", ".", suffix.strip("-")).strip(".")
-    if not release:
-        release = "1"
-    if not re.match(r"^[0-9]", release):
-        release = "0." + release
+    version, suffix = match.group(1), match.group(2).strip("-")
+    if not suffix:
+        return version, "1"
+
+    tokens = [token for token in re.split(r"[-_.]+", suffix) if token]
+    date = next((token for token in tokens if re.fullmatch(r"\d{8}", token)), "")
+    others = [
+        re.sub(r"[^0-9A-Za-z.]+", ".", token).strip(".")
+        for token in tokens
+        if token != date
+    ]
+    others = [token for token in others if token]
+
+    if date:
+        release = date + ("." + ".".join(others) if others else "")
+    else:
+        release = ".".join(others) if others else "1"
+        if not re.match(r"^[0-9]", release):
+            release = "0." + release
     return version, release
 
 
@@ -77,6 +96,12 @@ def pick_release(explicit_tag: str, token: str, arch: str = "amd64"):
         candidates = [release]
     else:
         candidates = _api_get(f"{API}/repos/{UPSTREAM_REPO}/releases?per_page=40", token)
+        # Do not rely on API ordering alone: sort newest published first.
+        candidates = sorted(
+            (item for item in candidates if isinstance(item, dict)),
+            key=lambda item: item.get("published_at") or item.get("created_at") or "",
+            reverse=True,
+        )
 
     asset_re = re.compile(rf"^crossdesk-linux-{re.escape(arch)}-.*\.deb$")
     for release in candidates:

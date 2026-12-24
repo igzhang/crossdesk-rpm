@@ -65,13 +65,51 @@ cp -a usr/. %{buildroot}/usr/
 # package is updated through dnf instead of having a .deb forced onto Fedora.
 rm -f %{buildroot}/usr/lib/crossdesk/package-name
 
+%post
+# Upstream ships systemd units for the optional X11 login-screen helper
+# (packaged since 1.7.13). Let systemd pick up new/changed unit files.
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || :
+    if [ "$1" -gt 1 ]; then
+        systemctl try-restart 'crossdesk-x11-login@*.service' >/dev/null 2>&1 || :
+    fi
+fi
+
+%preun
+if [ "$1" -eq 0 ]; then
+    # Mirror upstream prerm: remove X11-login bindings and stop/disable hosts.
+    if [ -x /usr/lib/crossdesk/crossdesk-x11-autostart ]; then
+        /usr/lib/crossdesk/crossdesk-x11-autostart uninstall >/dev/null 2>&1 || :
+    fi
+    for account in lightdm gdm Debian-gdm sddm; do
+        unit="crossdesk-x11-login@${account}.service"
+        if [ -d /run/systemd/system ]; then
+            systemctl stop "$unit" >/dev/null 2>&1 || :
+        fi
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+            systemctl disable "$unit" >/dev/null 2>&1 || :
+        fi
+    done
+fi
+
+%postun
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || :
+fi
+
 %files
 %license LICENSE
 %{_bindir}/crossdesk
 %{_bindir}/CrossDesk
-%{_prefix}/lib/crossdesk/crossdesk-bin
-%{_prefix}/lib/crossdesk/crossdesk_updater
-%{_prefix}/lib/crossdesk/libslint_cpp.so
+# Private payload directory: main binary, updater, Slint runtime and helpers
+# such as crossdesk-x11-autostart. Glob it so new upstream payload files in
+# this directory do not break the build again.
+%{_prefix}/lib/crossdesk/*
+# Optional X11 login-screen helper (new in 1.7.13). The Debian package installs
+# its launcher under /usr/sbin and its units under /usr/lib/systemd/system.
+/usr/sbin/crossdesk-x11-login
+%{_prefix}/lib/systemd/system/crossdesk-x11-*.service
+%{_prefix}/lib/systemd/system/crossdesk-x11-*.socket
 %{_datadir}/applications/crossdesk.desktop
 %{_datadir}/applications/crossdesk-remote-control.desktop
 %{_datadir}/icons/hicolor/*/apps/crossdesk.png
